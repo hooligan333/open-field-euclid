@@ -22,7 +22,7 @@ op1f_card_euclid_level:
 .global op1f_card_euclid
 .type op1f_card_euclid, STT_OBJECT
 op1f_card_euclid:
-    .long 0x44524143, 64, 7, 3
+    .long 0x44524143, 64, 7, 4
     .ascii "euclid"
     .fill 10, 1, 0
     .long euclid_frame

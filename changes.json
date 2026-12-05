@@ -1,4 +1,10 @@
 {"changes": [
+  {"version": 4, "date": "2026-12-04", "items": [
+    "Click the second knob (ochre) on euclid's page to stop the shown instrument's lanes, and again to start them.",
+    "Stopped, the page says STOPPED and the hint reads PUSH: START. Each instrument stops on its own.",
+    "Start with a take: with the lanes stopped and the tape standing, hold record and press a key. The lanes start with the take.",
+    "That key does not sound or set a note. The lanes go back to stopped when the tape stops."
+  ]},
   {"version": 3, "date": "2026-12-04", "items": [
     "Four Euclidean rhythm lanes for the synth and four for the drum: pick euclid in the sequencer list.",
     "T1 to T4 choose a lane; the four knobs set its steps, hits, rotate and rate. Shift: note, velocity, accent, gate.",

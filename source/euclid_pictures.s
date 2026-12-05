@@ -9,7 +9,7 @@
 .global op1f_art_euclid
 .type op1f_art_euclid, STT_OBJECT
 op1f_art_euclid:
-    .long 0x31545241, 1, 13162, 3
+    .long 0x31545241, 1, 15956, 4
     .ascii "euclid"
     .fill 10, 1, 0
 .global op1f_art_euclid_path
@@ -18,5 +18,5 @@ op1f_art_euclid_path:
     .fill 48, 1, 0
     .ascii "euclid-page.svg"
     .fill 9, 1, 0
-    .long 0, 13162, 0x2fed2bc3    /* examples/euclid/euclid-page.svg.make */
+    .long 0, 15956, 0x65065645    /* examples/euclid/euclid-page.svg.make */
 .size op1f_art_euclid, .-op1f_art_euclid

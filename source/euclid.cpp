@@ -7,11 +7,13 @@
 // The threads (section 4, the table of shared words in section 2).
 //   tick      the sequencer thread: the clock and every note call (eu_tick decides, eu_perform calls). It alone
 //             touches the tick state RUN; it reads the records through their sequence words
-//   key       any thread, the audio thread among them: writes `assign` inside op1f_mask while a T key is held; always
-//             answers 0, so the key plays
+//   key       any thread, the audio thread among them: writes `assign` inside op1f_mask while a T key is held, and
+//             answers 0, so the key plays; (version 4) but first, with record down on a standing tape and the host
+//             stopped, bumps arm[host] inside op1f_mask and takes the key (the armed start)
 //   run       the key, a MIDI or the start thread: on STOP only (version 3), inside op1f_mask, bumps epoch[host] and
 //             clears `ticking`, which the tick sets inside op1f_mask only while the epoch it read first has not moved
-//   input     the key thread (turns, T keys, knob presses); keys 13 to 53 are answered 0 before anything is read
+//   input     the key thread (turns, T keys, knob presses); keys 13 to 53 are answered 0 before anything is read,
+//             but (version 4) record (33), which may come on any thread: one store of rec_key, first of all
 //   shown, changed, playing   the display thread, outside the frame: single words
 //   frame     the display thread: everything else (the lanes, the masks, the records, the keep, the page, the log)
 // No callback but the frame logs; only the tick calls op1f_note_on / op1f_note_off, never inside a masked section.
@@ -32,6 +34,7 @@ static_assert((int)EU_ANS_NO_FILE == (int)OP1F_NO_FILE && (int)EU_ANS_TOO_LARGE 
               (int)EU_ANS_NOT_NOW == (int)OP1F_NOT_NOW, "the keep's answers are the header's");
 static_assert((int)EU_TOLD_LOADED == (int)OP1F_KEPT_LOADED && (int)EU_TOLD_MADE == (int)OP1F_KEPT_MADE, "the keep's hows are the header's");
 static_assert((int)EU_CLOCK_TAPE == (int)OP1F_CLOCK_TAPE, "the player's tape clock is the header's");
+static_assert((int)EU_CLOCK_OWN == (int)OP1F_CLOCK_OWN, "the player's own clock is the header's (version 4)");
 static_assert((int)EU_FLAG_GATE == 3 && (int)EU_FLAG_MUTED == 4 && (int)EU_LANE_GATE == (int)EU_FLAG_GATE &&
               (int)EU_LANE_MUTED == (int)EU_FLAG_MUTED, "the lane's flags as section 2, the keep's as the player's");
 
@@ -47,11 +50,14 @@ static_assert((int)EU_FLAG_GATE == 3 && (int)EU_FLAG_MUTED == 4 && (int)EU_LANE_
 
 enum { FRAME_LEVEL_4 = 40, INPUT_LEVEL_4 = 40, TICK_LEVEL_5 = 32, KEY_LEVEL_5 = 32, ASK = 0 };
 enum { KNOBS = 4, TURNED = 8,                                         // turned[k], +4 with shift
-       KEY_T1 = 6, KEY_T4 = 9, KEY_PLAYS_LO = 13, KEY_PLAYS_HI = 53,
+       KEY_T1 = 6, KEY_T4 = 9, KEY_PLAYS_LO = 13, KEY_PLAYS_HI = 53, KEY_RECORD = 33,
        CLICK_BLUE = 54, CLICK_SECOND = 55, CLICK_GREY = 56, CLICK_RED = 57,
        PRESS_BLUE = 61, PRESS_RED = 64 };
 enum { PAD_LO = 53, PAD_HI = 76, VEL_LO = 7, VEL_HI = 127, ACCENT_HI = 7,
-       QUIET_FRAMES = 30, FLASH_MS = 2000, PERIOD_FRAMES = 600, COUNT_LINES = 30, TURN_MOST = 127, PRESS_MOST = 16 };
+       QUIET_FRAMES = 30, FLASH_MS = 2000, PERIOD_FRAMES = 600, COUNT_LINES = 30, RUN_LINES = 30, TURN_MOST = 127, PRESS_MOST = 16 };
+// (version 4) rec_key's bits (section 2): record (33) down; the tape standing at that down (R7); `mine` at that down;
+// the downs seen from bit 16
+enum { REC_DOWN = 1, REC_STANDING = 2, REC_MINE = 4, REC_DOWNS_AT = 16 };
 
 static const char LOG_FILE[] = "op1f/euclid.cpp";
 static const char KEPT[] = "euclid_lanes";
@@ -71,6 +77,13 @@ static struct {
     volatile u32 shown_where, shown_how, told;       // shown; changed
     // the tick's counts (the tick alone writes them) and run's (inside op1f_mask)
     volatile u32 ticks, ons, offs, refused, late, gaps, rec_refused, realigns, stops;
+    // (version 4) stop and start (section 2's table; the tick alone owns the stop state, the others ask by counter)
+    volatile u32 toggle[2];                          // input: clicks of the second knob for host h (counter)
+    volatile u32 arm[2];                             // key, inside op1f_mask: armed starts asked for host h (counter)
+    volatile u32 rec_key;                            // input at 33's DOWN and UP, one store each; the frame's heal clears
+                                                     // bit 0 inside op1f_mask: REC_* bits, the downs seen from bit 16
+    volatile u32 run_word;                           // tick: bits 0-1 host stopped; bits 8-15, 16-23 the clicks taken
+    volatile u32 clicks, armed, back, turns;         // tick: its counts (turns: the clock it is handed turned to TAPE)
 } sh;
 
 static EuRecords REC;                                // the published records: the frame writes, the tick reads
@@ -93,6 +106,7 @@ extern "C" void euclid_tick(const Op1fTick* now) {
     EU_TICK_BETWEEN(0);
     in.host = h; in.pulse = now->pulse; in.count = now->count; in.clock = now->clock; in.jumped = now->jumped;
     in.us = now->us; in.ms = op1f_ms(); in.realign_req = sh.realign_req;
+    in.toggle = sh.toggle[h]; in.arm = sh.arm[h];    // (version 4) after the epoch: one read each, taken by difference
     EuActions a;
     eu_tick(&RUN, &REC, &in, &a);                    // steps 1, 2 and 6: decides, calls nothing
     EU_TICK_BETWEEN(1);
@@ -106,6 +120,9 @@ extern "C" void euclid_tick(const Op1fTick* now) {
     op1f_unmask(was);
     sh.pos_word[0] = a.pos_word[0];
     sh.pos_word[1] = a.pos_word[1];
+    sh.run_word = a.run_word;                        // (version 4) the stop state as the tick left it, one store
+    // (version 4) the turns to TAPE, from the clock the last tick published (R12), before clock_word is written
+    if (now->clock == (u32)OP1F_CLOCK_TAPE && (sh.clock_word >> 16) != (u32)OP1F_CLOCK_TAPE) sh.turns = sh.turns + 1u;
     sh.clock_word = (now->tempo > 0xFFFFu ? 0xFFFFu : now->tempo) | (now->clock & 0xFFFFu) << 16;
     sh.ticks = sh.ticks + 1u;
     sh.ons = sh.ons + d.ons;
@@ -115,21 +132,37 @@ extern "C" void euclid_tick(const Op1fTick* now) {
     sh.gaps = sh.gaps + a.gap;
     sh.rec_refused = sh.rec_refused + a.rec_refused;
     sh.realigns = sh.realigns + a.realigned;
+    sh.clicks = sh.clicks + a.clicks;                // (version 4)
+    sh.armed = sh.armed + a.armed;
+    sh.back = sh.back + a.back;
 }
 
-// ---- key (section 1 "Assigning", section 4): never takes the key
+// ---- key (section 1 "Assigning", section 4): takes no key but the armed start's (version 4)
 extern "C" int euclid_key(const Op1fKey* e) OP1F_NAMED("euclid_key");
 extern "C" int euclid_key(const Op1fKey* e) {
     if (e->bytes < (u32)KEY_LEVEL_5 || e->host > 1u || e->what != (u32)OP1F_DOWN || e->note > 127u) return 0;
+    // (version 4, R17) The assignment is decided first, exactly version 3's condition (the page up for the key's host
+    // and a T key held): a record word left set by a lost UP can never block or replace the T + key gesture.
     u32 held = sh.t_held;
-    if (held < 1u || held > 4u) return 0;
-    if (!(sh.shown_how & (u32)OP1F_SHOWN_UP) || sh.shown_where != e->host) return 0;
-    u32 word = e->host << 15 | (held - 1u) << 8 | e->note;
-    EU_KEY_BETWEEN();
-    u32 was = op1f_mask();
-    sh.assign = (((sh.assign >> 16) + 1u) << 16) | word;   // the serial taken and bumped in one masked section
-    op1f_unmask(was);
-    EU_KEY_BETWEEN();
+    if (held >= 1u && held <= 4u && (sh.shown_how & (u32)OP1F_SHOWN_UP) && sh.shown_where == e->host) {
+        u32 word = e->host << 15 | (held - 1u) << 8 | e->note;
+        EU_KEY_BETWEEN();
+        u32 was = op1f_mask();
+        sh.assign = (((sh.assign >> 16) + 1u) << 16) | word;   // the serial taken and bumped in one masked section
+        op1f_unmask(was);
+        EU_KEY_BETWEEN();
+        return 0;
+    }
+    // (version 4) The armed start (D4, R7), keys and MIDI alike, when the key does not assign: record down with the
+    // tape standing at its DOWN, and this host stopped (as the tick last published). Asks the tick to start the lanes
+    // and takes the key, so it does not sound; its UP is answered 0 by the line above. Never writes `assign` (D5: the
+    // key changes no lane value).
+    if ((sh.rec_key & (u32)(REC_DOWN | REC_STANDING)) == (u32)(REC_DOWN | REC_STANDING) && (sh.run_word >> e->host) & 1u) {
+        u32 was = op1f_mask();
+        sh.arm[e->host] = sh.arm[e->host] + 1u;      // several threads may interleave: none lost
+        op1f_unmask(was);
+        return 1;
+    }
     return 0;
 }
 
@@ -155,6 +188,7 @@ extern "C" void euclid_shown(unsigned where, unsigned how) {
 
 extern "C" int euclid_playing(unsigned host) OP1F_NAMED("euclid_playing");
 extern "C" int euclid_playing(unsigned host) {
+    if (host > 1u || (sh.run_word >> host) & 1u) return 0;            // (version 4) 0 while the host is stopped (D2)
     return sh.ticking == host + 1u ? 1 : 0;
 }
 
@@ -171,6 +205,16 @@ extern "C" int euclid_input(const Op1fInput* e) OP1F_NAMED("euclid_input");
 extern "C" int euclid_input(const Op1fInput* e) {
     if (e->bytes < (u32)INPUT_LEVEL_4) return 0;
     u32 what = e->what, k = e->key;
+    // (version 4) Record (33), on any thread, mine or not, before anything else: one store of rec_key each. Its DOWN
+    // reads the clock the tick last published (R7) and answers OP1F_SEEN, so the key goes on and its UP comes here too.
+    // With `shift` set it arms nothing and is answered 0 below, as DOWN_SHIFT (R19).
+    if (k == (u32)KEY_RECORD && what == (u32)OP1F_DOWN && !e->shift) {
+        u32 c = sh.clock_word >> 16, r = sh.rec_key;
+        sh.rec_key = (((r >> REC_DOWNS_AT) + 1u) << REC_DOWNS_AT) | (e->mine ? (u32)REC_MINE : 0u) |
+                     (c != (u32)OP1F_CLOCK_TAPE ? (u32)REC_STANDING : 0u) | (u32)REC_DOWN;
+        return OP1F_SEEN;
+    }
+    if (k == (u32)KEY_RECORD && what == (u32)OP1F_UP) { sh.rec_key = sh.rec_key & ~(u32)REC_DOWN; return 0; }
     if (what != (u32)OP1F_TURN && k >= (u32)KEY_PLAYS_LO && k <= (u32)KEY_PLAYS_HI) return 0;   // maybe the audio thread
     if (what == (u32)OP1F_UP && k >= (u32)KEY_T1 && k <= (u32)KEY_T4) {   // an up goes where its down went, mine or not
         u32 down = sh.t_down & ~(1u << (k - (u32)KEY_T1));
@@ -199,17 +243,23 @@ extern "C" int euclid_input(const Op1fInput* e) {
         if (shifted) sh.mute = sh.mute ^ (1u << lane);             // a toggle bit a lane: none lost in a frame
         else { sh.pick = bumped(sh.pick, lane); sh.t_down = sh.t_down | (1u << lane); sh.t_held = lane + 1u; }
     } else if (k == (u32)PRESS_BLUE) sh.realign_req = sh.realign_req + 1u;
+    else if (k == (u32)CLICK_SECOND) {                                // (version 4) stop or start the shown host (D1)
+        if (!shifted) { u32 h = sh.shown_where & 1u; sh.toggle[h] = sh.toggle[h] + 1u; }   // with shift: taken, nothing
+    }
     else if (k == (u32)CLICK_GREY) sh.press_rot0 = sh.press_rot0 + 1u;
     else if (k == (u32)CLICK_RED) {
         if (shifted) sh.press_prev = sh.press_prev + 1u;
         else sh.press_next = sh.press_next + 1u;
     }
-    return 1;                                                         // 62-64, 54, 55: taken and ignored
+    return 1;                                                         // 62-64, 54, shift + 55: taken and ignored
 }
 
 // ---- the frame's state: the edit lanes, the OWN copies, the pattern positions, what it has seen of the words
 static struct {
     u32 started, frames, count_lines, said_counts;
+    // (version 4) the record key's downs last seen by a frame with the page gone (the heal, section 7); the run line's
+    // own last-said sum and state, and its count (section 9); the two lines said once
+    u32 away_downs, run_lines, said_run_sum, said_run_state, said_rec_down, said_healed;
     EuLane lane[2][4], own[2][4];
     eu_u8 pat[2][4];                                                  // pattern position, 0 = OWN
     u32 chosen[2];                                                    // the chosen lane per host, 0..3
@@ -417,8 +467,8 @@ static u32 apply_input(u32 ms) {
 // text it shows and is set only when the text made differs. Without the picture, with a part of it missing, or when
 // the base does not take it, the page is painted whole (op1f_paint_text for the words) on the base's blank page.
 // What the page reads: st.lane / st.pat / st.chosen, st.flash / st.flash_until, st.quiet, REC (the frame's own
-// records: the rotated masks and first hits), sh.t_held, sh.shown_where, sh.shown_how, sh.pos_word[]. It writes nothing
-// the other threads read.
+// records: the rotated masks and first hits), sh.t_held, sh.shown_where, sh.shown_how, sh.pos_word[]; (version 4)
+// sh.run_word and sh.toggle[h] for the page's guess of the stop state. It writes nothing the other threads read.
 static const char PAGE_PICTURE[] = "euclid-page.svg";
 static const unsigned PC_BLUE = OP1F_COLOUR(0x3c, 0x60, 0x87), PC_DARKBLUE = OP1F_COLOUR(0x2b, 0x42, 0x61);
 static const unsigned PC_BROWN = OP1F_COLOUR(0x8a, 0x65, 0x3c), PC_UMBER = OP1F_COLOUR(0x5e, 0x55, 0x4b);
@@ -437,17 +487,20 @@ static const PageText PAGE_TEXT[TEXTS] = {
     { "eu_msg", 265, OP1F_LEFT, 4, 203, PC_LIGHT },
 };
 // The parts shown and hidden: the top row's two layers, MUTED, each small ring's chosen circle and mute slash, the
-// bottom line's two hint groups.
-enum { S_TOP_MAIN, S_TOP_SHIFT, S_MUTED, S_TSEL, S_TMUTE = S_TSEL + 4, S_BOT_MAIN = S_TMUTE + 4, S_BOT_SHIFT, SHOWS };
+// bottom line's two hint groups; (version 4) knob 2's hint, `PUSH: STOP` or `PUSH: START` without shift, and the
+// stopped mark `STOPPED` in the large ring.
+enum { S_TOP_MAIN, S_TOP_SHIFT, S_MUTED, S_TSEL, S_TMUTE = S_TSEL + 4, S_BOT_MAIN = S_TMUTE + 4, S_BOT_SHIFT,
+       S_K2_STOP, S_K2_START, S_STOPPED, SHOWS };
 static const char SHOW_ID[SHOWS][13] = { "eu_top_main", "eu_top_shift", "eu_muted", "eu_tsel_0", "eu_tsel_1",
                                          "eu_tsel_2", "eu_tsel_3", "eu_tmute_0", "eu_tmute_1", "eu_tmute_2",
-                                         "eu_tmute_3", "eu_bot_main", "eu_bot_shift" };
-static_assert(TEXTS + SHOWS == 20, "the picture's 20 parts (section 6)");
+                                         "eu_tmute_3", "eu_bot_main", "eu_bot_shift", "eu_k2_stop", "eu_k2_start",
+                                         "eu_stopped" };
+static_assert(TEXTS + SHOWS == 23, "the picture's 23 parts (section 6, version 4)");
 // The painted page's labels (the picture draws its own), by layer, under the values; and its other words.
 static const char PAGE_LABEL[2][4][8] = { { "STEPS", "HITS", "ROTATE", "RATE" }, { "NOTE", "VEL", "ACCENT", "GATE" } };
 static const unsigned short PAGE_LABEL_COLOUR[4] = { PC_DARKBLUE, PC_UMBER, PC_DARK1, PC_DARKRED };
 static const char PAGE_LANE[4][2] = { "1", "2", "3", "4" };
-enum { LABEL_Y = 22, LANE_X = 4, LANE_DX = 24, LANE_Y = 40, MUTED_X = 240, MUTED_Y = 120 };
+enum { LABEL_Y = 22, LANE_X = 4, LANE_DX = 24, LANE_Y = 40, MUTED_X = 240, MUTED_Y = 120, STOPPED_Y = 138 };
 // The rings (section 6, "Field" and "Marks"): places from core/eu_tables.h with the page's own centres.
 enum { RING_X = 240, RING_Y = 117, RING_R = 64, HEAD_IN = 50, HEAD_OUT = 56, START_IN = 71, START_OUT = 78,
        ACC_TIP = 79, ACC_BASE = 71, ACC_HALF = 5, SMALL_Y = 206, SMALL_R = 9 };
@@ -533,8 +586,8 @@ static void page_show(u32 k, u32 on) {
     op1f_show(pg.node[k], (int)on);
 }
 
-// The picture's page brought to the state: only what changed is called.
-static void page_update(u32 h, u32 shift) {
+// The picture's page brought to the state: only what changed is called. stopped: the page's guess (page_frame).
+static void page_update(u32 h, u32 shift, u32 stopped) {
     u32 c = st.chosen[h] & 3u;
     char text[PAGE_TEXT_ROOM];
     page_line(text);
@@ -545,6 +598,9 @@ static void page_update(u32 h, u32 shift) {
     page_show(S_BOT_MAIN, hint & (shift ^ 1u));
     page_show(S_BOT_SHIFT, hint & shift);
     page_show(S_MUTED, (st.lane[h][c].flags & (u32)EU_LANE_MUTED) ? 1u : 0u);
+    page_show(S_K2_STOP, (shift | stopped) ^ 1u);                     // (version 4) knob 2's hint: none with shift
+    page_show(S_K2_START, (shift ^ 1u) & stopped);
+    page_show(S_STOPPED, stopped);                                    // both layers, under any message
     for (u32 i = 0; i < 4u; ++i) {
         page_show(S_TSEL + i, i == c ? 1u : 0u);
         page_show(S_TMUTE + i, (st.lane[h][i].flags & (u32)EU_LANE_MUTED) ? 1u : 0u);
@@ -557,7 +613,7 @@ static void page_update(u32 h, u32 shift) {
 
 // Once: the picture made and every part found, then set to the state before the page is asked for. Answers the
 // document to stand in with: the picture's, or 0 for the base's blank page, painted.
-static void* page_make(u32 h, u32 shift) {
+static void* page_make(u32 h, u32 shift, u32 stopped) {
     pg.asked = 1;
     pg.doc = op1f_picture(CARD, PAGE_PICTURE);
     u32 missing = 0;
@@ -584,7 +640,7 @@ static void* page_make(u32 h, u32 shift) {
         had[0] = 1; had[1] = 0;                                       // no text equals it: every text set once
     }
     pg.up = 1;
-    page_update(h, shift);
+    page_update(h, shift, stopped);
     return pg.doc;
 }
 
@@ -615,14 +671,15 @@ static void page_radial(void* c, int r0, int r1, u32 n, u32 i, u32 k, unsigned c
 // rests 5 px; the current step lightgrey, 11 on a hit, 7 on a rest); the red playhead inside (2 lines); the grey start
 // mark outside at step ROTATE (3 lines), or with shift the grey accent mark on the accented hit (2 lines). Muted:
 // umber hits, darkblue rests, a grey current step, a darkred playhead. At most 32 + 2 + 3 = 37 calls. pos_word: the
-// frame's one read of sh.pos_word[h], so both rings show the same step.
-static void page_large(void* c, u32 h, u32 shift, u32 pos_word) {
+// frame's one read of sh.pos_word[h], so both rings show the same step. (version 4) stopped: no current step and no
+// playhead (the position taken as 32, none): at most 35 calls.
+static void page_large(void* c, u32 h, u32 shift, u32 pos_word, u32 stopped) {
     u32 i = st.chosen[h] & 3u;
     const EuLane* l = &st.lane[h][i];
     u32 n = l->steps;
     if (n < 1u || n > (u32)EU_RING_MAX) return;
     u32 mask = REC.rec[h][i][0], one = eu_w1_one_step(REC.rec[h][i][1]);
-    u32 pos = (pos_word >> (5u * i)) & 31u, muted = (l->flags & (u32)EU_LANE_MUTED) ? 1u : 0u;
+    u32 pos = stopped ? 32u : (pos_word >> (5u * i)) & 31u, muted = (l->flags & (u32)EU_LANE_MUTED) ? 1u : 0u;
     unsigned hit_c = muted ? PC_UMBER : PC_BROWN, rest_c = muted ? PC_DARKBLUE : PC_BLUE;
     unsigned now_c = muted ? PC_GREY : PC_LIGHT, head_c = muted ? PC_DARKRED : PC_RED;
     u32 accent = shift && l->accent && mask ? 1u : 0u;
@@ -645,14 +702,15 @@ static void page_large(void* c, u32 h, u32 shift, u32 pos_word) {
 }
 
 // The small rings of host h: for a lane not chosen, a 3 px dot a hit (grey, darkgrey1 muted) and the current step
-// 5 px (lightgrey, grey muted); for the chosen lane only its current dot. At most 3 x 32 + 1 = 97 calls.
-static void page_small(void* c, u32 h, u32 pos_word) {
+// 5 px (lightgrey, grey muted); for the chosen lane only its current dot. At most 3 x 32 + 1 = 97 calls. (version 4)
+// stopped: no current dot (the position taken as 32): at most 96.
+static void page_small(void* c, u32 h, u32 pos_word, u32 stopped) {
     u32 chosen = st.chosen[h] & 3u;
     for (u32 i = 0; i < 4u; ++i, pos_word >>= 5) {
         const EuLane* l = &st.lane[h][i];
         u32 n = l->steps;
         if (n < 1u || n > (u32)EU_RING_MAX) continue;
-        u32 mask = REC.rec[h][i][0], pos = pos_word & 31u, muted = (l->flags & (u32)EU_LANE_MUTED) ? 1u : 0u;
+        u32 mask = REC.rec[h][i][0], pos = stopped ? 32u : pos_word & 31u, muted = (l->flags & (u32)EU_LANE_MUTED) ? 1u : 0u;
         int cx = SMALL_X[i];
         for (u32 j = 0; j < n; ++j) {
             u32 now = j == pos;
@@ -674,8 +732,8 @@ static void page_paint_text(void* c, const char* text, int x, int y, u32 align, 
 }
 
 // The painted page: the words of the picture in the base's own letters at scale 2, the lanes as numbers, no small
-// rings and no knob hints. At most 16 texts.
-static void page_paint(void* c, u32 h, u32 shift) {
+// rings and no knob hints. At most 16 texts; (version 4) 17 with `STOPPED` (lightgrey, under MUTED) while stopped.
+static void page_paint(void* c, u32 h, u32 shift, u32 stopped) {
     char text[PAGE_TEXT_ROOM];
     for (u32 t = 0; t < (u32)T_MSG; ++t) {                            // the four values, the pattern, the note
         const PageText* p = &PAGE_TEXT[t];
@@ -689,6 +747,7 @@ static void page_paint(void* c, u32 h, u32 shift) {
         page_paint_text(c, PAGE_LANE[i], LANE_X + LANE_DX * (int)i, LANE_Y, OP1F_LEFT, i == chosen ? PC_LIGHT : muted ? PC_DARK1 : PC_GREY);
     }
     if (st.lane[h][chosen].flags & (u32)EU_LANE_MUTED) page_paint_text(c, "MUTED", MUTED_X, MUTED_Y, OP1F_CENTRE, PC_GREY);
+    if (stopped) page_paint_text(c, "STOPPED", MUTED_X, STOPPED_Y, OP1F_CENTRE, PC_LIGHT);
     const PageText* m = &PAGE_TEXT[T_MSG];
     page_line(text);
     if (text[0]) page_paint_text(c, text, m->x, m->y, m->align, m->colour);
@@ -697,8 +756,12 @@ static void page_paint(void* c, u32 h, u32 shift) {
 
 static void page_frame(const Op1fFrame* now) {
     u32 h = sh.shown_where & 1u, shift = now->shift ? 1u : 0u;      // shift read once, in the frame it changes
+    // (version 4) the page's guess of host h's stop state (sections 2, 6): run_word read once, then toggle[h] once; the
+    // clicks the tick has not taken yet flip what it published, so a click shows in the frame after it, ticks or not
+    u32 run = sh.run_word, toggles = sh.toggle[h];
+    u32 stopped = ((run >> h) & 1u) ^ ((toggles - (run >> (8u + 8u * h))) & 1u);
     if (!pg.asked) {                                                  // once: the picture's page, or the blank page painted
-        void* doc = page_make(h, shift);
+        void* doc = page_make(h, shift, stopped);
         if (op1f_page_stand_in(CARD, ASK, doc)) {
             op1f_log(3, LOG_FILE, 1, doc ? "euclid: its page stands in (picture)" : "euclid: its page stands in (painted)");
         } else {                                                      // asked once only: painted when it is shown
@@ -706,14 +769,37 @@ static void page_frame(const Op1fFrame* now) {
             op1f_log(2, LOG_FILE, 1, "euclid: the base did not take its page");
         }
     }
-    if (pg.up) page_update(h, shift);                                 // every frame, shown or not: no stale first frame
+    if (pg.up) page_update(h, shift, stopped);                        // every frame, shown or not: no stale first frame
     if (now->page != CARD || !now->canvas) return;
-    if (!pg.up) page_paint(now->canvas, h, shift);
+    if (!pg.up) page_paint(now->canvas, h, shift, stopped);
     u32 pos_word = sh.pos_word[h];                                    // read once: the large and small rings agree
-    page_large(now->canvas, h, shift, pos_word);
-    if (pg.up) page_small(now->canvas, h, pos_word);                  // the painted page has no small rings
+    page_large(now->canvas, h, shift, pos_word, stopped);
+    if (pg.up) page_small(now->canvas, h, pos_word, stopped);         // the painted page has no small rings
 }
 // ==== END OF THE PAGE ==============================================================================================
+
+// (version 4) The record key, once a frame (section 7, the heal; section 9, the lines said once). Record's down always
+// leaves the page (probe A), so its UP may never come here: a frame with the page gone keeps the downs it sees; a
+// frame with the page up clears bit 0 only for a DOWN such a frame has seen, whose UP never came. A DOWN no frame saw
+// with the page gone (a key really held) is left alone.
+static void record_key_frame() {
+    u32 r = sh.rec_key;
+    if (r >> REC_DOWNS_AT && !st.said_rec_down) {
+        st.said_rec_down = 1;
+        op1f_log(3, LOG_FILE, 8, "euclid: the record key came down (mine %u)", (r & (u32)REC_MINE) ? 1u : 0u);
+    }
+    if (!(sh.shown_how & (u32)OP1F_SHOWN_UP)) { st.away_downs = r >> REC_DOWNS_AT; return; }
+    if (!(r & (u32)REC_DOWN) || (r >> REC_DOWNS_AT) != st.away_downs) return;
+    u32 healed = 0;
+    u32 was = op1f_mask();                                            // one masked read and write of bit 0 only
+    r = sh.rec_key;
+    if ((r & (u32)REC_DOWN) && (r >> REC_DOWNS_AT) == st.away_downs) { sh.rec_key = r & ~(u32)REC_DOWN; healed = 1; }
+    op1f_unmask(was);
+    if (healed && !st.said_healed) {
+        st.said_healed = 1;
+        op1f_log(2, LOG_FILE, 9, "euclid: the record key's up did not come: cleared at the page's entry");
+    }
+}
 
 extern "C" void euclid_frame(const Op1fFrame* now) OP1F_NAMED("euclid_frame");
 extern "C" void euclid_frame(const Op1fFrame* now) {
@@ -731,6 +817,7 @@ extern "C" void euclid_frame(const Op1fFrame* now) {
         st.ticks_seen = sh.ticks;
     }
     if (!(sh.shown_how & (u32)OP1F_SHOWN_UP)) sh.t_held = 0;          // the page is gone: no T key is held on it
+    record_key_frame();                                               // (version 4) the heal and its lines
     u32 t = sh.told;                                                  // changed runs on this thread, never inside this call
     sh.told = 0;
     if (t & (1u << OP1F_KEPT_LOADED)) eu_keep_told(&st.keep, (u32)OP1F_KEPT_LOADED);
@@ -761,6 +848,19 @@ extern "C" void euclid_frame(const Op1fFrame* now) {
                      ticks, ons, offs, refused, late, gaps, rr, realigns, assigns, stops, h,
                      eu_mask(l[0].hits, l[0].steps, l[0].rot), eu_mask(l[1].hits, l[1].steps, l[1].rot),
                      eu_mask(l[2].hits, l[2].steps, l[2].rot), eu_mask(l[3].hits, l[3].steps, l[3].rot));
+        }
+        // (version 4, R4, R15) the run line: right after the counts line's check, said or not, ticks or not, when one
+        // of its values moved since it was last said. Its counts only grow, so their sum tells; the stopped bits and
+        // the clock go both ways, so they are compared as one word of their own (a start by a click moves `stopped`
+        // down by one and `clicks` up by one, which a sum alone would miss).
+        u32 run = sh.run_word, s0 = run & 1u, s1 = (run >> 1) & 1u, clicks = sh.clicks, armed = sh.armed, back = sh.back;
+        u32 record = sh.rec_key >> REC_DOWNS_AT, clock = sh.clock_word >> 16, turns = sh.turns;
+        u32 run_sum = clicks + armed + back + record + turns, run_state = s0 | s1 << 1 | clock << 2;
+        if ((run_sum != st.said_run_sum || run_state != st.said_run_state) && st.run_lines < (u32)RUN_LINES) {
+            st.said_run_sum = run_sum; st.said_run_state = run_state;
+            ++st.run_lines;
+            op1f_log(3, LOG_FILE, 10, "euclid: run: stopped %u %u, clicks %u, armed %u, back %u, record %u, clock %u, turns %u",
+                     s0, s1, clicks, armed, back, record, clock, turns);
         }
     }
 }
