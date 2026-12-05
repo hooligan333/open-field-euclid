@@ -1,0 +1,60 @@
+{
+  "about": "euclid: a sequencer of level 5 (docs/level-5.md) for the synth and the drum, with four Euclidean rhythm lanes for each: k hits spread as evenly as they go over n steps (Bjorklund's rule), each lane with its own steps (1 to 32), hits, rotation, rate (1/2 to 1/32, triplets among them), note or pad, velocity, accent on the first hit and gate. T1 to T4 choose a lane and the four knobs edit it, with shift its note, velocity, accent and gate; shift + T mutes a lane, the blue knob pressed realigns every lane at the next beat, and the red knob clicked steps through twelve named patterns (tresillo, cinquillo, bossa, the 12/8 bell and others) and back to the lane as the owner left it. Holding a T key while a key or MIDI note comes assigns that note to the lane; the key still plays. The lanes follow the tape's clock while it plays, restarting together when it starts, and the unit's own clock while it is stopped. Its page, its own picture euclid-page.svg with the chosen lane painted as one large ring and all four as small rings below it, stands in for the sequencer screen; without the picture it is painted on the base's blank page. Both lane sets are kept with the tape as euclid_lanes (level 7). It plays only with op1f_note_on and op1f_note_off, changes no place of the firmware, names no address and needs the base.",
+  "name": "euclid",
+  "version": 3,
+  "interface": 1,
+  "build": "euclid",
+  "sources": [
+    "examples/euclid/euclid.cpp",
+    "examples/euclid/euclid_card.s",
+    "examples/euclid/euclid_pictures.s"
+  ],
+  "works_with": [],
+  "serves": [],
+  "exports": [],
+  "pictures": [
+    {
+      "name": "euclid-page.svg",
+      "file": "examples/euclid/euclid-page.svg.make"
+    }
+  ],
+  "card": {
+    "level": 7,
+    "frame": "euclid_frame",
+    "pick": null,
+    "pictures": true,
+    "input": "euclid_input",
+    "folders": [],
+    "asks": [
+      {
+        "kind": "sequencer",
+        "name": "euclid",
+        "synth_only": false,
+        "all_midi": true,
+        "shown": "euclid_shown",
+        "tick": "euclid_tick",
+        "key": "euclid_key",
+        "run": "euclid_run",
+        "octave": null,
+        "playing": "euclid_playing"
+      },
+      {
+        "kind": "keeps",
+        "name": "euclid",
+        "changed": "euclid_changed",
+        "keys": [
+          {
+            "name": "euclid_lanes",
+            "files": [
+              "tape"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "marks": [],
+  "named": true,
+  "sum": true,
+  "path": null
+}

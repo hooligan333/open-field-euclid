@@ -1,0 +1,9 @@
+{"changes": [
+  {"version": 3, "date": "2026-12-04", "items": [
+    "Four Euclidean rhythm lanes for the synth and four for the drum: pick euclid in the sequencer list.",
+    "T1 to T4 choose a lane; the four knobs set its steps, hits, rotate and rate. Shift: note, velocity, accent, gate.",
+    "Click the orange knob for a named rhythm (tresillo, bossa, bell 12/8 and nine more); shift + T1 to T4 mutes a lane.",
+    "Hold a T key and play a key or send a MIDI note to give that lane its note or drum pad.",
+    "The lanes follow the tape and are kept with it."
+  ]}
+]}
