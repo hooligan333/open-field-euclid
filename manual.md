@@ -6,8 +6,6 @@ Four Euclidean rhythm lanes for the synth and four for the drum. A lane spreads 
 
 ## Switch it on
 
-`sequencer`
-
 1. On the synth or the drum, open the list of sequencers and pick **euclid**. Pack sequencers come after the unit's own seven, in file-name order.
 2. Press the sequencer key to switch it on.
 3. The page stands in for the sequencer screen. The lanes start together at the next eighth of the clock.
